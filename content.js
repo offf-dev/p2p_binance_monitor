@@ -1,9 +1,10 @@
 // content.js
 
-// Если расширение только что было перезагружено — обновим страницу Binance
-if (performance.getEntriesByType("navigation")[0]?.type === "reload") {
-    // не трогаем
-} else {
+// Если расширение только что было перезагружено — обновим страницу Binance.
+// willReload === true значит эта загрузка временная: ни поллинг команд,
+// ни автостарт мониторинга на ней запускать нельзя.
+const willReload = performance.getEntriesByType("navigation")[0]?.type !== "reload";
+if (willReload) {
     if (document.readyState === 'complete') {
         location.reload();
     } else {
@@ -29,6 +30,40 @@ let ui = null;
 
 // Способ оплаты, который должен быть выбран в форме ордера
 const PREFERRED_PAYMENT = 'Monobank';
+
+// Куда возвращаться по команде /resume
+const P2P_URL = 'https://p2p.binance.com/ru/trade/Monobank/USDT?fiat=UAH';
+
+// У Binance-расширения свой бот (не общий с BingX), поэтому команды без префикса,
+// а getUpdates читаем целиком — чужих сообщений в этом боте нет.
+const TG_LONG_POLL_SEC = 25;
+const TG_MAX_CMD_AGE_SEC = 120;
+const TG_COMMANDS = {
+    '/resume': 'resume',
+    '/stop': 'stop',
+    '/status': 'status',
+    '/price': 'price',
+    '/amount': 'amount',
+    '/help': 'help',
+    '/start': 'help'   // Telegram шлёт /start при первом открытии чата с ботом
+};
+// Меню по кнопке «/» в Telegram (setMyCommands)
+const TG_MENU = [
+    { command: 'status', description: 'Что сейчас происходит' },
+    { command: 'resume', description: 'Вернуться к объявлениям и продолжить мониторинг' },
+    { command: 'stop', description: 'Остановить мониторинг' },
+    { command: 'price', description: 'Целевой курс: /price 46.20' },
+    { command: 'amount', description: 'Сумма, UAH: /amount 1000 5000 (макс. можно не писать)' },
+    { command: 'help', description: 'Список команд' }
+];
+const TG_HELP = [
+    'Binance P2P:',
+    '/status — что сейчас происходит',
+    '/resume — вернуться к объявлениям и продолжить мониторинг',
+    '/stop — остановить мониторинг',
+    '/price 46.20 — целевой курс (не выше)',
+    '/amount 1000 5000 — сумма от и до, UAH; /amount 1000 — от 1000 без верхней границы'
+].join('\n');
 
 const selectors = {
     row: 'tbody.bn-web-table-tbody > tr.bn-web-table-row:not(.AdvTableList__promoted-header-row):not(.AdvTableList__pin-to-top)',
@@ -153,10 +188,19 @@ function waitFor(getter, timeout = 5000, step = 100) {
 }
 
 // ===== Telegram =====
-// Ключи хранилища те же, что в p2p_bingx_monitor, но хранилище у каждого
-// расширения своё — значения нужно ввести здесь заново.
+// У Binance-расширения свой бот (не тот, что у p2p_bingx_monitor):
+// токен и chat_id — только в telegram.config.json. В панель их не выводим:
+// она встроена в страницу binance.com, и скрипты страницы видят её DOM.
 function getStorage(keys) {
     return new Promise(resolve => chrome.storage.local.get(keys, resolve));
+}
+
+function setStorage(obj) {
+    return new Promise(resolve => chrome.storage.local.set(obj, resolve));
+}
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 // telegram.config.json лежит в .gitignore: его может не быть — это норма.
@@ -174,14 +218,8 @@ function loadTelegramFileConfig() {
     return tgFileConfigPromise;
 }
 
-// Файл главнее панели: что задано в telegram.config.json, то и используется.
 async function tgGetConfig() {
-    const file = await loadTelegramFileConfig();
-    const stored = await getStorage(['telegramToken', 'telegramChatId']);
-    return {
-        token: file.token || (stored.telegramToken || '').trim(),
-        chatId: file.chatId || (stored.telegramChatId || '').trim()
-    };
+    return loadTelegramFileConfig();
 }
 
 async function tgSend(text) {
@@ -206,6 +244,275 @@ async function tgSendWith(token, chatId, text) {
         console.error('[P2P Monitor] TG send:', e);
         return { ok: false, reason: e.message };
     }
+}
+
+// ===== Команды из Telegram =====
+let tgOffset = null;
+let commandLoopRunning = false;
+let holdsPollLock = false;
+// Если вкладка упала между выполнением команды и подтверждением offset,
+// Telegram отдаст ту же команду ещё раз — помним, что уже выполнено
+let handledIds = new Set();
+
+async function loadHandledIds() {
+    const { tgHandledIds } = await getStorage(['tgHandledIds']);
+    handledIds = new Set(Array.isArray(tgHandledIds) ? tgHandledIds : []);
+}
+
+async function rememberHandled(id) {
+    handledIds.add(id);
+    const kept = [...handledIds].slice(-50);
+    handledIds = new Set(kept);
+    await setStorage({ tgHandledIds: kept });
+}
+
+async function tgPollUpdates(token, offset, timeoutSec) {
+    const url = `https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&timeout=${timeoutSec}`;
+    const res = await fetch(url);
+    const json = await res.json();
+    if (!json.ok) {
+        const err = new Error(json.description || 'getUpdates failed');
+        err.errorCode = json.error_code;
+        throw err;
+    }
+    return json.result;
+}
+
+// Если у бота настроен webhook, getUpdates молча не работает
+async function tgDeleteWebhook(token) {
+    try {
+        await fetch(`https://api.telegram.org/bot${token}/deleteWebhook`, { method: 'POST' });
+    } catch (e) {
+        console.warn('[P2P Monitor] deleteWebhook:', e);
+    }
+}
+
+// update_id у каждого бота свой: offset храним вместе с id бота, иначе после
+// смены бота сохранённый offset от старого мог бы навсегда спрятать все апдейты.
+const botIdOf = token => String(token).split(':')[0];
+
+async function saveOffset(token, offset) {
+    tgOffset = offset;
+    await setStorage({ tgOffsetByBot: { bot: botIdOf(token), offset } });
+}
+
+async function tgEnsureOffset(token) {
+    if (tgOffset !== null) return tgOffset;
+    const { tgOffsetByBot } = await getStorage(['tgOffsetByBot']);
+    if (tgOffsetByBot?.bot === botIdOf(token)) {
+        tgOffset = tgOffsetByBot.offset;
+        return tgOffset;
+    }
+    // Первый запуск с этим ботом: читаем с начала, старые команды отсеет TG_MAX_CMD_AGE_SEC
+    tgOffset = 0;
+    return tgOffset;
+}
+
+// Меню команд по кнопке «/» — один раз на бота
+async function tgEnsureMenu(token) {
+    const { tgMenuSetFor } = await getStorage(['tgMenuSetFor']);
+    const key = `${botIdOf(token)}:${TG_MENU.map(c => c.command).join(',')}`;
+    if (tgMenuSetFor === key) return;
+    try {
+        const res = await fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ commands: TG_MENU })
+        });
+        if ((await res.json()).ok) await setStorage({ tgMenuSetFor: key });
+    } catch (e) {
+        console.warn('[P2P Monitor] setMyCommands:', e);
+    }
+}
+
+// Вкладок с Binance может быть несколько, а getUpdates раздаёт апдейты
+// только одному читателю — поллит та вкладка, что успела взять лок.
+async function acquirePollLock(pollToken) {
+    const { tgPollLock: lock } = await getStorage(['tgPollLock']);
+    // TTL чуть больше длинного опроса: владелец продлевает лок каждый цикл
+    if (lock && lock.token !== pollToken && Date.now() - lock.ts < 40000) return false;
+    await setStorage({ tgPollLock: { token: pollToken, ts: Date.now() } });
+    holdsPollLock = true;
+    return true;
+}
+
+// Уходя со страницы, отдаём лок сразу, иначе следующая ждала бы протухания
+window.addEventListener('pagehide', () => {
+    if (holdsPollLock) chrome.storage.local.remove('tgPollLock');
+});
+
+function buildStatusMessage() {
+    const page = location.href.length > 90 ? location.href.slice(0, 90) + '…' : location.href;
+    const val = el => (el?.value || '').trim() || '—';
+    return [
+        isMonitoring ? '▶️ Мониторинг идёт' : '⏸ Мониторинг не запущен',
+        `Страница: ${page}`,
+        `Фильтр: курс ≤ ${val(ui?.targetPriceInput)}, сумма ${val(ui?.minAmountInput)} – ${val(ui?.maxAmountInput)} UAH`,
+        `Автозаполнение: ${ui?.autoFillInput?.checked ? 'вкл' : 'выкл'}` +
+        `, автоподтверждение: ${ui?.autoConfirmInput?.checked ? 'вкл' : 'выкл'}`
+    ].join('\n');
+}
+
+async function cmdResume() {
+    const res = ui?.startMonitoring?.();
+    if (res?.ok) {
+        await tgSend(`▶️ Мониторинг возобновлён\n${res.summary}`);
+        return;
+    }
+    // Мы не на странице объявлений (или таблица не отрисована) — уходим туда,
+    // а стартуем уже после загрузки
+    await setStorage({ p2pResumeOnLoad: true });
+    await tgSend(`↩️ Возвращаюсь на страницу объявлений...\n(${res?.reason || 'панель ещё не готова'})`);
+    location.href = P2P_URL;
+}
+
+// Команда из TG_COMMANDS; 'unknown' — что-то со слэшем, но не наше;
+// null — обычный текст (команды только со слэшем).
+function classifyMessage(text) {
+    const word = text.toLowerCase().split(/[\s@]/)[0];
+    if (TG_COMMANDS[word]) return TG_COMMANDS[word];
+    if (word.startsWith('/')) return 'unknown';
+    return null;
+}
+
+const parseNum = s => parseFloat(String(s).replace(/\s/g, '').replace(',', '.'));
+
+// Меняем поле панели так же, как это сделал бы пользователь: через событие input
+// срабатывает сохранение в chrome.storage. Фильтр мониторинга фиксируется при старте,
+// поэтому если он идёт — перезапускаем с новыми значениями.
+function applyPanelValues(values) {
+    for (const [el, v] of values) {
+        el.value = v;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    if (!isMonitoring) return 'Мониторинг не запущен — значения применятся при /resume.';
+    const res = ui.startMonitoring();
+    return res.ok ? `Мониторинг перезапущен.\n${res.summary}` : `⚠️ Перезапустить не удалось: ${res.reason}`;
+}
+
+async function cmdPrice(text) {
+    if (!ui?.targetPriceInput) return tgSend('⚠️ Панель на этой странице не загружена.');
+    const arg = text.split(/\s+/)[1];
+    if (arg === undefined) return tgSend(`Сейчас курс ≤ ${ui.targetPriceInput.value || '—'}\nПоменять: /price 46.20`);
+    const price = parseNum(arg);
+    if (!Number.isFinite(price) || price < 10 || price > 200) {
+        return tgSend(`Не понял курс «${arg}». Пример: /price 46.20`);
+    }
+    const note = applyPanelValues([[ui.targetPriceInput, String(price)]]);
+    return tgSend(`✅ Курс: не выше ${price}\n${note}`);
+}
+
+async function cmdAmount(text) {
+    if (!ui?.minAmountInput) return tgSend('⚠️ Панель на этой странице не загружена.');
+    const [, a, b] = text.split(/\s+/);
+    if (a === undefined) {
+        return tgSend(`Сейчас сумма ${ui.minAmountInput.value || '—'} – ${ui.maxAmountInput.value || 'без верхней границы'} UAH\n` +
+            'Поменять: /amount 1000 5000 или /amount 1000');
+    }
+    const min = parseNum(a);
+    const max = b === undefined ? null : parseNum(b);
+    if (!Number.isFinite(min) || min <= 0 || (max !== null && (!Number.isFinite(max) || max < min))) {
+        return tgSend(`Не понял сумму «${text.split(/\s+/).slice(1).join(' ')}». Пример: /amount 1000 5000`);
+    }
+    const note = applyPanelValues([
+        [ui.minAmountInput, String(min)],
+        [ui.maxAmountInput, max === null ? '' : String(max)]
+    ]);
+    return tgSend(`✅ Сумма: ${min}${max === null ? ' и выше' : ` – ${max}`} UAH\n${note}`);
+}
+
+async function handleTelegramCommand(action, text) {
+    switch (action) {
+        case 'price':
+            return cmdPrice(text);
+        case 'amount':
+            return cmdAmount(text);
+        case 'resume':
+            return cmdResume();
+        case 'stop':
+            stopMonitoring('Остановлено командой из Telegram');
+            return tgSend('⏹ Мониторинг остановлен.');
+        case 'status':
+            return tgSend(buildStatusMessage());
+        case 'help':
+            return tgSend(TG_HELP);
+        default:
+            return tgSend(`Не знаю команду «${text}».\n\n${TG_HELP}`);
+    }
+}
+
+async function telegramCommandLoop() {
+    if (commandLoopRunning) return;
+    commandLoopRunning = true;
+    const pollToken = Math.random().toString(36).slice(2);
+    let webhookCleared = false;
+    await loadHandledIds();
+
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+        try {
+            const { token, chatId } = await tgGetConfig();
+            if (!token || !chatId) { await sleep(15000); continue; }
+            if (!await acquirePollLock(pollToken)) { await sleep(5000); continue; }
+
+            if (!webhookCleared) {
+                await tgDeleteWebhook(token);
+                await tgEnsureMenu(token);
+                webhookCleared = true;
+            }
+
+            const offset = await tgEnsureOffset(token);
+            // Бот только наш, поэтому обычный long poll: ответ приходит сразу,
+            // как только написали, а в тишине соединение висит до 25 секунд.
+            const updates = await tgPollUpdates(token, offset, TG_LONG_POLL_SEC);
+
+            for (const u of updates) {
+                // Подтверждаем всё подряд: чужих читателей у бота нет.
+                // Сообщения не из нашего чата игнорируем — писать боту может кто угодно.
+                await saveOffset(token, u.update_id + 1);
+                const msg = u.message;
+                const text = (msg?.text || '').trim();
+                if (!text || String(msg.chat?.id) !== String(chatId)) continue;
+                // Команды, пролежавшие в очереди (вкладка была закрыта), не выполняем
+                const ageSec = Date.now() / 1000 - (msg.date || 0);
+                if (ageSec > TG_MAX_CMD_AGE_SEC) {
+                    console.log('[P2P Monitor] TG: пропускаю старую команду', text, Math.round(ageSec) + 'с');
+                    continue;
+                }
+
+                const action = classifyMessage(text);
+                if (action === null) continue;
+                if (handledIds.has(u.update_id)) continue;
+                await rememberHandled(u.update_id);
+
+                console.log('[P2P Monitor] TG команда:', text);
+                await handleTelegramCommand(action, text);
+            }
+        } catch (e) {
+            // 409 = кто-то ещё читает этого бота. Не шумим и уступаем.
+            const conflict = e.errorCode === 409;
+            if (!conflict) console.warn('[P2P Monitor] TG poll:', e.message || e);
+            await sleep(conflict ? 30000 : 5000);
+        }
+    }
+}
+
+// После перехода на страницу объявлений поднимаем мониторинг сами
+async function resumeAfterNavigation() {
+    const { p2pResumeOnLoad } = await getStorage(['p2pResumeOnLoad']);
+    if (!p2pResumeOnLoad) return;
+    await setStorage({ p2pResumeOnLoad: false });
+
+    const table = await waitFor(() => document.querySelector(selectors.row), 20000);
+    if (!table) {
+        await tgSend('⚠️ Вернулся на страницу объявлений, но таблица так и не загрузилась');
+        return;
+    }
+
+    const res = ui.startMonitoring();
+    await tgSend(res.ok
+        ? `▶️ Мониторинг возобновлён\n${res.summary}`
+        : `⚠️ Не удалось возобновить: ${res.reason}`);
 }
 
 // Снимок строки делаем до клика: после него React перерисовывает таблицу
@@ -266,7 +573,7 @@ function buildOrderMessage({ ok, offer, criteria, filledAmount, reason, paymentU
         );
     }
 
-    lines.push(`Время: ${new Date().toLocaleString('ru-RU')}`);
+    lines.push(`Время: ${new Date().toLocaleString('ru-RU')}`, '', 'Продолжить мониторинг: /resume');
     return lines.join('\n');
 }
 
@@ -522,7 +829,7 @@ function initializePanel() {
     const toggleBtn = document.getElementById('toggleCollapse');
     const panel = document.querySelector('.monitoring-panel');
 
-    checkBtn.onclick = () => {
+    const runSelectorCheck = () => {
         const rows = document.querySelectorAll(selectors.row);
         let validCount = 0;
         rows.forEach(row => {
@@ -531,6 +838,11 @@ function initializePanel() {
             }
         });
         selectorsValid = validCount > 0;
+        return validCount;
+    };
+
+    checkBtn.onclick = () => {
+        const validCount = runSelectorCheck();
         statusSpan.textContent = selectorsValid
             ? `Селекторы найдены ✅ (строк: ${validCount})`
             : 'Селекторы не найдены ❌';
@@ -540,12 +852,13 @@ function initializePanel() {
     const maxAmountInput = document.getElementById('maxAmount');
     const autoFillInput = document.getElementById('autoFill');
     const autoConfirmInput = document.getElementById('autoConfirm');
-    const tgTokenInput = document.getElementById('telegramToken');
-    const tgChatIdInput = document.getElementById('telegramChatId');
     const tgTestBtn = document.getElementById('testTelegram');
     const tgStatusSpan = document.getElementById('telegramStatus');
 
-    ui = { startBtn, stopBtn, statusSpan, autoFillInput, autoConfirmInput };
+    ui = {
+        startBtn, stopBtn, statusSpan, autoFillInput, autoConfirmInput,
+        targetPriceInput, minAmountInput, maxAmountInput
+    };
 
     const syncAutoConfirm = () => {
         autoConfirmInput.disabled = !autoFillInput.checked;
@@ -585,62 +898,45 @@ function initializePanel() {
     autoConfirmInput.addEventListener('change', persistInputs);
     syncAutoConfirm();
 
-    // Токен и chat_id храним отдельными ключами — так же, как в p2p_bingx_monitor
-    chrome.storage.local.get(['telegramToken', 'telegramChatId'], (data) => {
-        if (data.telegramToken) tgTokenInput.value = data.telegramToken;
-        if (data.telegramChatId) tgChatIdInput.value = data.telegramChatId;
-    });
-    tgTokenInput.addEventListener('input', () => {
-        chrome.storage.local.set({ telegramToken: tgTokenInput.value.trim() });
-    });
-    tgChatIdInput.addEventListener('input', () => {
-        chrome.storage.local.set({ telegramChatId: tgChatIdInput.value.trim() });
-    });
-    loadTelegramFileConfig().then(file => {
-        const fromFile = 'Задано в telegram.config.json';
-        if (file.token) {
-            tgTokenInput.value = file.token;
-            tgTokenInput.disabled = true;
-            tgTokenInput.title = fromFile;
-        }
-        if (file.chatId) {
-            tgChatIdInput.value = file.chatId;
-            tgChatIdInput.disabled = true;
-            tgChatIdInput.title = fromFile;
-        }
-        if (file.token || file.chatId) tgStatusSpan.textContent = 'TG: из файла';
+    // Раньше токен можно было ввести в панели — подчищаем остатки из storage
+    chrome.storage.local.remove(['telegramToken', 'telegramChatId']);
+    loadTelegramFileConfig().then(({ token, chatId }) => {
+        tgStatusSpan.textContent = token && chatId ? 'TG: настроен' : 'TG: нет telegram.config.json';
     });
 
     tgTestBtn.onclick = async () => {
         const { token, chatId } = await tgGetConfig();
         if (!token || !chatId) {
-            tgStatusSpan.textContent = 'Заполните token и chat_id';
+            tgStatusSpan.textContent = 'Нет token/chatId в telegram.config.json';
             return;
         }
         tgStatusSpan.textContent = 'Отправляем...';
         const res = await tgSendWith(token, chatId, 'P2P Monitor: тестовое сообщение ✅');
-        tgStatusSpan.textContent = res.ok ? 'Telegram OK ✅' : `Telegram ❌ ${res.reason}`;
+        let bot = '';
+        try {
+            const me = await (await fetch(`https://api.telegram.org/bot${token}/getMe`)).json();
+            if (me.ok) bot = ` @${me.result.username}`;
+        } catch (e) { /* имя бота — только для красоты */ }
+        tgStatusSpan.textContent = res.ok ? `TG${bot} ✅` : `TG${bot} ❌ ${res.reason}`;
     };
 
-    startBtn.onclick = () => {
+    const startMonitoring = () => {
+        runSelectorCheck();
         if (!selectorsValid) {
-            statusSpan.textContent = 'Сначала проверьте селекторы!';
-            return;
+            return { ok: false, reason: 'таблица объявлений на странице не найдена' };
         }
 
-        const targetPriceRaw = targetPriceInput.value.replace(',', '.');
-        const minRaw  = minAmountInput.value.replace(',', '');
-        const maxRaw  = maxAmountInput.value.replace(',', '');
-
-        const targetPrice = parseFloat(targetPriceRaw);
-        const minAmount   = parseFloat(minRaw);
+        const targetPrice = parseFloat(targetPriceInput.value.replace(',', '.'));
+        const minAmount   = parseFloat(minAmountInput.value.replace(',', ''));
+        const maxRaw      = maxAmountInput.value.replace(',', '');
         const maxAmount   = maxRaw.trim() !== '' ? parseFloat(maxRaw) : null;
 
         if (isNaN(targetPrice) || isNaN(minAmount) || minAmount <= 0) {
-            statusSpan.textContent = 'Некорректные значения цены или минимальной суммы';
-            return;
+            return { ok: false, reason: 'некорректные курс или минимальная сумма' };
         }
 
+        clearInterval(monitoringInterval);
+        clearTimeout(resumeTimeout);
         isMonitoring = true;
         startBtn.disabled = true;
         stopBtn.disabled = false;
@@ -650,6 +946,18 @@ function initializePanel() {
             () => runMonitoringStep(targetPrice, minAmount, maxAmount, statusSpan),
             1000
         );
+
+        return {
+            ok: true,
+            summary: `Фильтр: курс ≤ ${targetPrice}, сумма ${minAmount}`
+                + (maxAmount ? ` – ${maxAmount}` : ' и выше') + ' UAH'
+        };
+    };
+    ui.startMonitoring = startMonitoring;
+
+    startBtn.onclick = () => {
+        const res = startMonitoring();
+        if (!res.ok) statusSpan.textContent = `Не запущено: ${res.reason}`;
     };
 
     stopBtn.onclick = () => stopMonitoring('Мониторинг остановлен.');
@@ -663,4 +971,9 @@ function initializePanel() {
 
     updateNbuRate();
     setInterval(updateNbuRate, 60 * 60 * 1000);
+
+    if (!willReload) {
+        resumeAfterNavigation();
+        telegramCommandLoop();
+    }
 }
