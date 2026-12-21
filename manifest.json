@@ -1,17 +1,23 @@
 {
   "manifest_version": 3,
   "name": "Binance Monitoring Extension",
-  "version": "1.1",
+  "version": "1.2",
   "description": "Monitors Binance prices and alerts on target price",
   "permissions": [
     "activeTab",
     "scripting",
-    "storage"
+    "storage",
+    "alarms"
   ],
   "host_permissions": [
     "https://bank.gov.ua/*",
-    "https://api.telegram.org/*"
+    "https://api.telegram.org/*",
+    "*://*.binance.com/*",
+    "*://*.bnbstatic.com/*"
   ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "content_scripts": [
     {
       "matches": ["*://*.binance.com/*"],
@@ -23,7 +29,6 @@
     {
       "resources": [
         "panel.html",
-        "telegram.config.json",
         "sound/beep.mp3",
         "icon48.jpg",
         "icon128.jpg"

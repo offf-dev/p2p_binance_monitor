@@ -1,16 +1,8 @@
 // content.js
-
-// Если расширение только что было перезагружено — обновим страницу Binance.
-// willReload === true значит эта загрузка временная: ни поллинг команд,
-// ни автостарт мониторинга на ней запускать нельзя.
-const willReload = performance.getEntriesByType("navigation")[0]?.type !== "reload";
-if (willReload) {
-    if (document.readyState === 'complete') {
-        location.reload();
-    } else {
-        window.addEventListener('load', () => location.reload());
-    }
-}
+//
+// Telegram-бота опрашивает background.js (service worker). Здесь — только страница:
+// панель, мониторинг таблицы, автозаполнение ордера, страница ордера (чат, «оплатил»,
+// «отменить») и «удалённые руки» — снимок открытого окна Binance с кнопками для Telegram.
 
 // Добавление панели
 fetch(chrome.runtime.getURL('panel.html'))
@@ -27,43 +19,26 @@ let isMonitoring = false;
 let resumeTimeout = null;
 let selectorsValid = false;
 let ui = null;
+let myTabId = null;       // сообщает background в ответ на hello; нужен для кнопок /screen
+let orderFlowBusy = false; // идёт автозаполнение — не мешаем ему восстановлением
 
 // Способ оплаты, который должен быть выбран в форме ордера
 const PREFERRED_PAYMENT = 'Monobank';
 
-// Куда возвращаться по команде /resume
-const P2P_URL = 'https://p2p.binance.com/ru/trade/Monobank/USDT?fiat=UAH';
+const ORDER_RE = /fiatOrderDetail|orderNo=/i;
+const isOrderPage = () => ORDER_RE.test(location.href);
+const pageKind = () => (isOrderPage() ? 'order' : /\/trade\//i.test(location.pathname) ? 'list' : 'other');
 
-// У Binance-расширения свой бот (не общий с BingX), поэтому команды без префикса,
-// а getUpdates читаем целиком — чужих сообщений в этом боте нет.
-const TG_LONG_POLL_SEC = 25;
-const TG_MAX_CMD_AGE_SEC = 120;
-const TG_COMMANDS = {
-    '/resume': 'resume',
-    '/stop': 'stop',
-    '/status': 'status',
-    '/price': 'price',
-    '/amount': 'amount',
-    '/help': 'help',
-    '/start': 'help'   // Telegram шлёт /start при первом открытии чата с ботом
-};
-// Меню по кнопке «/» в Telegram (setMyCommands)
-const TG_MENU = [
-    { command: 'status', description: 'Что сейчас происходит' },
-    { command: 'resume', description: 'Вернуться к объявлениям и продолжить мониторинг' },
-    { command: 'stop', description: 'Остановить мониторинг' },
-    { command: 'price', description: 'Целевой курс: /price 46.20' },
-    { command: 'amount', description: 'Сумма, UAH: /amount 1000 5000 (макс. можно не писать)' },
-    { command: 'help', description: 'Список команд' }
-];
-const TG_HELP = [
-    'Binance P2P:',
-    '/status — что сейчас происходит',
-    '/resume — вернуться к объявлениям и продолжить мониторинг',
-    '/stop — остановить мониторинг',
-    '/price 46.20 — целевой курс (не выше)',
-    '/amount 1000 5000 — сумма от и до, UAH; /amount 1000 — от 1000 без верхней границы'
-].join('\n');
+// Объявление, на котором споткнулись, не трогаем столько времени
+const SKIP_AD_MS = 10 * 60 * 1000;
+// Не больше стольких автовозвратов за 10 минут — иначе что-то сломано, зовём человека
+const MAX_RECOVERIES = 6;
+
+// Окно Binance с текстом такого рода — объявление ушло, ордер не создан.
+// Такие закрываем сами и возвращаемся к мониторингу.
+// Тексты Binance: «Объявление отключено. Пожалуйста, выберите другое объявление.»,
+// «Объявление офлайн или недоступно…», «Цена изменилась…», «Недостаточно активов для приема ордеров».
+const AD_GONE_RE = /офлайн|offline|отключен|другое объявление|another ad|недоступ|unavailable|не доступ|изменил|изменен|changed|updated|не найден|not found|закрыт|продан|sold|недостаточн|insufficient|лимит|limit|истек|expired|не удалось|failed|ошибк|error|try again|повтор|оновл|обнов|refresh|не соответств|requirement|не можете|cannot|can't|unable|занят|busy/i;
 
 const selectors = {
     row: 'tbody.bn-web-table-tbody > tr.bn-web-table-row:not(.AdvTableList__promoted-header-row):not(.AdvTableList__pin-to-top)',
@@ -82,10 +57,23 @@ const selectors = {
     amountMax: 'td[aria-colindex="3"] .bn-flex.flex-wrap.body3 > div:last-child',
     payment: 'td[aria-colindex="4"] .PaymentMethodItem__text',
     // способ оплаты внутри формы ордера (он же — пункты выпадающего списка)
-    paymentItem: '.PaymentMethodItem__text'
+    paymentItem: '.PaymentMethodItem__text',
+    // модальные окна Binance (bn-modal) и всё, что честно помечено как диалог
+    dialog: '[role="dialog"], [role="alertdialog"], .bn-modal-wrap, .bn-modal, .bn-dialog'
 };
 
+// Кнопки на странице ордера ищем по тексту: он переживает редизайны.
+// Тексты — из переводов самого Binance (bin.bnbstatic.com/api/i18n/-/web/cms/<lang>/c2c-ui):
+//   c2c-ui-orderDetail-btn-transferred   RU «Оплачено, далее»   EN «Transferred, Notify Seller»
+//   c2c-ui-orderDetail-buy-step-1-message RU «Переведено, далее» EN «Transferred and Notify Seller»
+//   c2c-ui-fiatorder-tansferNext          RU «Оплатить ордер»    EN «Transferred，Next»
+//   c2c-ui-orderDetail-btn-cancel-order   RU «Отменить ордер»    EN «Cancel Order»
+// «Переведено» без «далее» — это статус ордера, а не кнопка, поэтому без него.
+const PAID_RE = /оплачено,?\s*далее|переведено,?\s*далее|оплатить ордер|уведомить продавца|transferred[,，\s]*(and\s*)?(notify seller|next)|сплачено,?\s*далі|переказано,?\s*далі|повідомити продавця/i;
+const CANCEL_RE = /^(отменить ордер|скасувати ордер|cancel order)$/i;
+
 function stopMonitoring(message) {
+    const was = isMonitoring;
     isMonitoring = false;
     clearInterval(monitoringInterval);
     clearTimeout(resumeTimeout);
@@ -96,13 +84,7 @@ function stopMonitoring(message) {
         ui.stopBtn.disabled = true;
         if (message) ui.statusSpan.textContent = message;
     }
-}
-
-function logOffer(index, price, amount, priceOk, amountOk, targetPrice, minAmount, maxAmount) {
-    console.log(`[P2P Monitor] Объявление #${index + 1}:`);
-    console.log(`  → Цена: ${price} (введено как ${targetPrice}) → ${priceOk ? 'OK ≤' : 'НЕ подходит >'}`);
-    console.log(`  → Сумма: ${amount} (диапазон: ${minAmount} ${maxAmount ? '– ' + maxAmount : 'и больше'}) → ${amountOk ? 'OK' : 'НЕ подходит'}`);
-    console.log('---');
+    if (was) bg({ type: 'state', monitoring: false });
 }
 
 async function updateNbuRate() {
@@ -158,9 +140,11 @@ function formatAmountForInput(amount, sampleText) {
     return detectDecimalSeparator(sampleText) === ',' ? str.replace('.', ',') : str;
 }
 
-// Поле контролируется React: пишем через нативный сеттер и сами шлём input/change
+// Поле контролируется React: пишем через нативный сеттер (input или textarea)
+// и сами шлём input/change
 function setInputValue(input, value) {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
     input.focus();
     if (setter) setter.call(input, value); else input.value = value;
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -187,10 +171,10 @@ function waitFor(getter, timeout = 5000, step = 100) {
     });
 }
 
-// ===== Telegram =====
-// У Binance-расширения свой бот (не тот, что у p2p_bingx_monitor):
-// токен и chat_id — только в telegram.config.json. В панель их не выводим:
-// она встроена в страницу binance.com, и скрипты страницы видят её DOM.
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 function getStorage(keys) {
     return new Promise(resolve => chrome.storage.local.get(keys, resolve));
 }
@@ -199,180 +183,197 @@ function setStorage(obj) {
     return new Promise(resolve => chrome.storage.local.set(obj, resolve));
 }
 
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+// ===== Связь с background.js =====
+function bg(msg) {
+    return new Promise(resolve => {
+        try {
+            chrome.runtime.sendMessage(msg, res => {
+                void chrome.runtime.lastError;   // фон перезапускается — не страшно
+                resolve(res || null);
+            });
+        } catch (e) {
+            // Расширение перезагрузили, а эту страницу — ещё нет
+            resolve(null);
+        }
+    });
 }
 
-// telegram.config.json лежит в .gitignore: его может не быть — это норма.
-let tgFileConfigPromise = null;
-function loadTelegramFileConfig() {
-    if (!tgFileConfigPromise) {
-        tgFileConfigPromise = fetch(chrome.runtime.getURL('telegram.config.json'))
-            .then(res => (res.ok ? res.json() : null))
-            .then(cfg => ({
-                token: String(cfg?.token || '').trim(),
-                chatId: String(cfg?.chatId || '').trim()
-            }))
-            .catch(() => ({ token: '', chatId: '' }));
+// Все сообщения в Telegram уходят через фон: токен страница не видит
+async function tgSend(text, keyboard) {
+    const res = await bg({ type: 'tg_send', text, keyboard });
+    return res || { ok: false, reason: 'расширение недоступно — перезагрузите страницу' };
+}
+
+const btn = (text, data) => ({ text, callback_data: data });
+const KB_RESUME = [[btn('▶️ Продолжить мониторинг', 'c:resume'), btn('📊 Статус', 'c:status')]];
+
+// ===== DOM-утилиты для «удалённых рук» =====
+function isVisible(el) {
+    if (!el?.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) !== 0;
+}
+
+const inPanel = el => !!el.closest('.monitoring-panel');
+
+function cleanText(text, max = 1500) {
+    const s = String(text || '')
+        .split('\n').map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean)
+        .join('\n');
+    return s.length > max ? s.slice(0, max - 1) + '…' : s;
+}
+
+const labelOf = el => cleanText(
+    el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '', 60
+).replace(/\n/g, ' ');
+
+// Открытое модальное окно Binance (верхнее), кроме формы ордера и списка способов оплаты
+function findBlockingDialog() {
+    const all = Array.from(document.querySelectorAll(selectors.dialog)).filter(el =>
+        isVisible(el)
+        && !inPanel(el)
+        && !el.querySelector(selectors.orderAmount)
+        && !el.querySelector(selectors.paymentItem)
+        && (el.innerText || '').trim()
+    );
+    // .bn-modal-wrap > .bn-modal > [role=dialog] — берём внешний
+    const outer = all.filter(el => !all.some(o => o !== el && o.contains(el)));
+    return outer[outer.length - 1] || null;
+}
+
+function visibleButtons(scope) {
+    const list = Array.from(scope.querySelectorAll('button, [role="button"], a.bn-button'))
+        .filter(el => isVisible(el) && !inPanel(el));
+    // кнопка внутри кнопки — оставляем внешнюю
+    return list.filter(el => !list.some(o => o !== el && o.contains(el)));
+}
+
+function findButtonByText(re, scope = document) {
+    const hits = visibleButtons(scope).filter(el => re.test(labelOf(el)));
+    // самый короткий текст — самый точный матч
+    hits.sort((a, b) => labelOf(a).length - labelOf(b).length);
+    return hits[0] || null;
+}
+
+// Закрыть окно «объявление недоступно» и т.п. Только «безопасными» кнопками:
+// «Подтвердить»/«Купить» здесь могли бы создать ордер, который мы считаем несостоявшимся.
+const SAFE_CLOSE_RE = /^(ок|ok|окей|понятно|зрозуміло|got it|закрыть|закрити|close|обновить|оновити|refresh|назад|back|отмена|скасувати|cancel)$/i;
+
+async function dismissDialog(dlg) {
+    const ok = visibleButtons(dlg).find(el => SAFE_CLOSE_RE.test(labelOf(el)))
+        || dlg.querySelector('[aria-label*="close" i], .bn-modal-close, .bn-modal-close-icon');
+    if (ok) ok.click();
+    else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    return waitFor(() => !isVisible(dlg) || null, 2000);
+}
+
+// ===== Снимок экрана для Telegram: текст окна + его кнопки/галочки =====
+let uiSnap = { id: 0, els: [] };
+
+function snapshotControls(scope, limit) {
+    const items = [];
+    const seen = new Set();
+    const push = (el, kind, label, extra = {}) => {
+        if (!el || seen.has(el) || items.length >= limit) return;
+        seen.add(el);
+        items.push({ el, kind, label: label || '(без подписи)', ...extra });
+    };
+
+    // Галочки и радио: родной input у Binance обычно спрятан, кликаем по обёртке
+    scope.querySelectorAll('input[type="checkbox"], input[type="radio"], [role="checkbox"], [role="radio"]').forEach(inp => {
+        const holder = inp.closest('label') || (isVisible(inp) ? inp : inp.parentElement);
+        if (!holder || !isVisible(holder) || inPanel(holder)) return;
+        const isRadio = inp.type === 'radio' || inp.getAttribute('role') === 'radio';
+        const checked = inp.checked === true
+            || inp.getAttribute('aria-checked') === 'true'
+            || /checked/i.test(holder.className || '');
+        const text = labelOf(holder.tagName === 'LABEL' ? holder : (holder.parentElement || holder));
+        push(isVisible(inp) ? inp : holder, isRadio ? 'radio' : 'check', text, { checked, owner: holder });
+    });
+
+    visibleButtons(scope).forEach(el => {
+        if (items.some(i => i.owner?.contains(el))) return;
+        const label = labelOf(el);
+        if (!label) return;
+        push(el, 'button', label, { disabled: isButtonBlocked(el) });
+    });
+    return items;
+}
+
+function chatRoot() {
+    const input = findChatInput();
+    return input ? findChatList(input)?.parentElement || null : null;
+}
+
+let lastShownDialog = null;   // окно, которое уже ушло в Telegram
+
+function buildSnapshot(header = '') {
+    const dlg = findBlockingDialog();
+    let scope = dlg;
+    let title;
+    if (dlg) {
+        lastShownDialog = dlg;
+        title = `🪟 Окно Binance:\n${cleanText(dlg.innerText, 1500)}`;
+    } else if (isOrderPage()) {
+        scope = orderContainer() || document.body;
+        title = '🧾 Страница ордера, открытых окон нет. Кнопки на странице:';
+    } else {
+        return {
+            text: `${header ? header + '\n\n' : ''}Открытых окон Binance нет.\nСтраница: ${location.href.slice(0, 120)}`,
+            keyboard: [[btn('🔄 Обновить', 'c:screen'), btn('📊 Статус', 'c:status')]]
+        };
     }
-    return tgFileConfigPromise;
+
+    const chat = !dlg ? chatRoot() : null;
+    const items = snapshotControls(scope, dlg ? 16 : 12).filter(i => !chat || !chat.contains(i.el));
+    uiSnap = { id: (uiSnap.id + 1) % 10000, els: items.map(i => i.el) };
+
+    const keyboard = items.map((it, idx) => {
+        const mark = it.kind === 'check' ? (it.checked ? '☑️ ' : '⬜ ')
+            : it.kind === 'radio' ? (it.checked ? '🔘 ' : '⚪ ')
+            : it.disabled ? '🚫 ' : '👉 ';
+        return [btn(mark + it.label.slice(0, 50), `u:${myTabId}:${uiSnap.id}:${idx}`)];
+    });
+    keyboard.push([btn('🔄 Обновить', 'c:screen')]);
+
+    return {
+        text: `${header ? header + '\n\n' : ''}${title}${items.length ? '' : '\n(кнопок не нашёл)'}`,
+        keyboard
+    };
 }
 
-async function tgGetConfig() {
-    return loadTelegramFileConfig();
-}
-
-async function tgSend(text) {
-    const { token, chatId } = await tgGetConfig();
-    if (!token || !chatId) return { ok: false, reason: 'не заданы token/chat_id' };
-    return tgSendWith(token, chatId, text);
-}
-
-// api.telegram.org отдаёт Access-Control-Allow-Origin: *, поэтому content script
-// может стучаться туда напрямую, без service worker'а.
-async function tgSendWith(token, chatId, text) {
-    try {
-        const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true })
-        });
-        const json = await res.json();
-        if (!json.ok) console.warn('[P2P Monitor] TG sendMessage not ok:', json);
-        return { ok: !!json.ok, reason: json.description || '' };
-    } catch (e) {
-        console.error('[P2P Monitor] TG send:', e);
-        return { ok: false, reason: e.message };
+async function clickFromSnapshot(snap, idx) {
+    const el = snap === uiSnap.id ? uiSnap.els[idx] : null;
+    if (!el?.isConnected) {
+        return buildSnapshot('⚠️ Экран уже поменялся — вот актуальный:');
     }
-}
-
-// ===== Команды из Telegram =====
-let tgOffset = null;
-let commandLoopRunning = false;
-let holdsPollLock = false;
-// Если вкладка упала между выполнением команды и подтверждением offset,
-// Telegram отдаст ту же команду ещё раз — помним, что уже выполнено
-let handledIds = new Set();
-
-async function loadHandledIds() {
-    const { tgHandledIds } = await getStorage(['tgHandledIds']);
-    handledIds = new Set(Array.isArray(tgHandledIds) ? tgHandledIds : []);
-}
-
-async function rememberHandled(id) {
-    handledIds.add(id);
-    const kept = [...handledIds].slice(-50);
-    handledIds = new Set(kept);
-    await setStorage({ tgHandledIds: kept });
-}
-
-async function tgPollUpdates(token, offset, timeoutSec) {
-    const url = `https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&timeout=${timeoutSec}`;
-    const res = await fetch(url);
-    const json = await res.json();
-    if (!json.ok) {
-        const err = new Error(json.description || 'getUpdates failed');
-        err.errorCode = json.error_code;
-        throw err;
+    const label = labelOf(el) || 'элемент';
+    if (isButtonBlocked(el)) {
+        return buildSnapshot(`🚫 «${label}» сейчас неактивна (часто сначала нужно поставить галочку).`);
     }
-    return json.result;
+    el.click();
+    await sleep(1200);
+    return buildSnapshot(`✅ Нажал «${label}»`);
 }
 
-// Если у бота настроен webhook, getUpdates молча не работает
-async function tgDeleteWebhook(token) {
-    try {
-        await fetch(`https://api.telegram.org/bot${token}/deleteWebhook`, { method: 'POST' });
-    } catch (e) {
-        console.warn('[P2P Monitor] deleteWebhook:', e);
-    }
-}
-
-// update_id у каждого бота свой: offset храним вместе с id бота, иначе после
-// смены бота сохранённый offset от старого мог бы навсегда спрятать все апдейты.
-const botIdOf = token => String(token).split(':')[0];
-
-async function saveOffset(token, offset) {
-    tgOffset = offset;
-    await setStorage({ tgOffsetByBot: { bot: botIdOf(token), offset } });
-}
-
-async function tgEnsureOffset(token) {
-    if (tgOffset !== null) return tgOffset;
-    const { tgOffsetByBot } = await getStorage(['tgOffsetByBot']);
-    if (tgOffsetByBot?.bot === botIdOf(token)) {
-        tgOffset = tgOffsetByBot.offset;
-        return tgOffset;
-    }
-    // Первый запуск с этим ботом: читаем с начала, старые команды отсеет TG_MAX_CMD_AGE_SEC
-    tgOffset = 0;
-    return tgOffset;
-}
-
-// Меню команд по кнопке «/» — один раз на бота
-async function tgEnsureMenu(token) {
-    const { tgMenuSetFor } = await getStorage(['tgMenuSetFor']);
-    const key = `${botIdOf(token)}:${TG_MENU.map(c => c.command).join(',')}`;
-    if (tgMenuSetFor === key) return;
-    try {
-        const res = await fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ commands: TG_MENU })
-        });
-        if ((await res.json()).ok) await setStorage({ tgMenuSetFor: key });
-    } catch (e) {
-        console.warn('[P2P Monitor] setMyCommands:', e);
-    }
-}
-
-// Вкладок с Binance может быть несколько, а getUpdates раздаёт апдейты
-// только одному читателю — поллит та вкладка, что успела взять лок.
-async function acquirePollLock(pollToken) {
-    const { tgPollLock: lock } = await getStorage(['tgPollLock']);
-    // TTL чуть больше длинного опроса: владелец продлевает лок каждый цикл
-    if (lock && lock.token !== pollToken && Date.now() - lock.ts < 40000) return false;
-    await setStorage({ tgPollLock: { token: pollToken, ts: Date.now() } });
-    holdsPollLock = true;
-    return true;
-}
-
-// Уходя со страницы, отдаём лок сразу, иначе следующая ждала бы протухания
-window.addEventListener('pagehide', () => {
-    if (holdsPollLock) chrome.storage.local.remove('tgPollLock');
-});
-
+// ===== Удалённые команды (из background.js) =====
 function buildStatusMessage() {
     const page = location.href.length > 90 ? location.href.slice(0, 90) + '…' : location.href;
     const val = el => (el?.value || '').trim() || '—';
-    return [
+    const lines = [
         isMonitoring ? '▶️ Мониторинг идёт' : '⏸ Мониторинг не запущен',
         `Страница: ${page}`,
         `Фильтр: курс ≤ ${val(ui?.targetPriceInput)}, сумма ${val(ui?.minAmountInput)} – ${val(ui?.maxAmountInput)} UAH`,
         `Автозаполнение: ${ui?.autoFillInput?.checked ? 'вкл' : 'выкл'}` +
         `, автоподтверждение: ${ui?.autoConfirmInput?.checked ? 'вкл' : 'выкл'}`
-    ].join('\n');
-}
-
-async function cmdResume() {
-    const res = ui?.startMonitoring?.();
-    if (res?.ok) {
-        await tgSend(`▶️ Мониторинг возобновлён\n${res.summary}`);
-        return;
+    ];
+    if (orderMode) {
+        lines.push(`Ордер: ${orderMode.orderNo || '?'}, чат: ${orderMode.relay ? 'подключён' : 'не найден'}`);
     }
-    // Мы не на странице объявлений (или таблица не отрисована) — уходим туда,
-    // а стартуем уже после загрузки
-    await setStorage({ p2pResumeOnLoad: true });
-    await tgSend(`↩️ Возвращаюсь на страницу объявлений...\n(${res?.reason || 'панель ещё не готова'})`);
-    location.href = P2P_URL;
-}
-
-// Команда из TG_COMMANDS; 'unknown' — что-то со слэшем, но не наше;
-// null — обычный текст (команды только со слэшем).
-function classifyMessage(text) {
-    const word = text.toLowerCase().split(/[\s@]/)[0];
-    if (TG_COMMANDS[word]) return TG_COMMANDS[word];
-    if (word.startsWith('/')) return 'unknown';
-    return null;
+    if (findBlockingDialog()) lines.push('🪟 На экране открыто окно Binance — /screen');
+    return lines.join('\n');
 }
 
 const parseNum = s => parseFloat(String(s).replace(/\s/g, '').replace(',', '.'));
@@ -390,129 +391,143 @@ function applyPanelValues(values) {
     return res.ok ? `Мониторинг перезапущен.\n${res.summary}` : `⚠️ Перезапустить не удалось: ${res.reason}`;
 }
 
-async function cmdPrice(text) {
-    if (!ui?.targetPriceInput) return tgSend('⚠️ Панель на этой странице не загружена.');
+function cmdPrice(text) {
     const arg = text.split(/\s+/)[1];
-    if (arg === undefined) return tgSend(`Сейчас курс ≤ ${ui.targetPriceInput.value || '—'}\nПоменять: /price 46.20`);
+    if (arg === undefined) return { text: `Сейчас курс ≤ ${ui.targetPriceInput.value || '—'}\nПоменять: /price 46.20` };
     const price = parseNum(arg);
     if (!Number.isFinite(price) || price < 10 || price > 200) {
-        return tgSend(`Не понял курс «${arg}». Пример: /price 46.20`);
+        return { text: `Не понял курс «${arg}». Пример: /price 46.20` };
     }
     const note = applyPanelValues([[ui.targetPriceInput, String(price)]]);
-    return tgSend(`✅ Курс: не выше ${price}\n${note}`);
+    return { text: `✅ Курс: не выше ${price}\n${note}` };
 }
 
-async function cmdAmount(text) {
-    if (!ui?.minAmountInput) return tgSend('⚠️ Панель на этой странице не загружена.');
+function cmdAmount(text) {
     const [, a, b] = text.split(/\s+/);
     if (a === undefined) {
-        return tgSend(`Сейчас сумма ${ui.minAmountInput.value || '—'} – ${ui.maxAmountInput.value || 'без верхней границы'} UAH\n` +
-            'Поменять: /amount 1000 5000 или /amount 1000');
+        return {
+            text: `Сейчас сумма ${ui.minAmountInput.value || '—'} – ${ui.maxAmountInput.value || 'без верхней границы'} UAH\n` +
+                'Поменять: /amount 1000 5000 или /amount 1000'
+        };
     }
     const min = parseNum(a);
     const max = b === undefined ? null : parseNum(b);
     if (!Number.isFinite(min) || min <= 0 || (max !== null && (!Number.isFinite(max) || max < min))) {
-        return tgSend(`Не понял сумму «${text.split(/\s+/).slice(1).join(' ')}». Пример: /amount 1000 5000`);
+        return { text: `Не понял сумму «${text.split(/\s+/).slice(1).join(' ')}». Пример: /amount 1000 5000` };
     }
     const note = applyPanelValues([
         [ui.minAmountInput, String(min)],
         [ui.maxAmountInput, max === null ? '' : String(max)]
     ]);
-    return tgSend(`✅ Сумма: ${min}${max === null ? ' и выше' : ` – ${max}`} UAH\n${note}`);
+    return { text: `✅ Сумма: ${min}${max === null ? ' и выше' : ` – ${max}`} UAH\n${note}` };
 }
 
-async function handleTelegramCommand(action, text) {
-    switch (action) {
-        case 'price':
-            return cmdPrice(text);
-        case 'amount':
-            return cmdAmount(text);
-        case 'resume':
-            return cmdResume();
+// /resume, когда вкладка уже на списке: запускаемся на месте, если страница в порядке.
+// Иначе background уведёт вкладку на список и запустит мониторинг после загрузки.
+function tryResumeInPlace() {
+    if (pageKind() !== 'list') return { ok: false, reason: 'вкладка не на странице объявлений' };
+    if (orderFlowBusy) return { ok: false, reason: 'идёт оформление ордера' };
+    if (findBlockingDialog()) return { ok: false, reason: 'на странице висело окно Binance' };
+    if (document.querySelector(selectors.orderForm)) return { ok: false, reason: 'была раскрыта форма ордера' };
+    const res = ui.startMonitoring();
+    return res.ok ? { ok: true, text: `▶️ Мониторинг возобновлён\n${res.summary}` } : res;
+}
+
+async function confirmOrderAction(kind) {
+    const b = findOrderButton(kind);
+    if (!b) return buildSnapshot(`Кнопку «${kind === 'paid' ? 'оплачено' : 'отменить'}» не нашёл. Вот что есть на экране:`);
+    const what = kind === 'paid'
+        ? 'Продавец получит уведомление, что вы перевели деньги. Делайте это только после реального перевода.'
+        : 'Ордер будет отменён. Если вы уже перевели деньги — НЕ отменяйте.';
+    return {
+        text: `Нажать «${labelOf(b)}» в ордере ${orderMode?.orderNo || ''}?\n${what}`,
+        keyboard: [[
+            btn(kind === 'paid' ? '✅ Да, я оплатил' : '❌ Да, отменить', kind === 'paid' ? 'y:paid' : 'y:cancel'),
+            btn('Нет', 'n')
+        ]]
+    };
+}
+
+async function doOrderAction(kind) {
+    const b = findOrderButton(kind);
+    if (!b) return buildSnapshot('⚠️ Кнопка пропала со страницы. Вот что сейчас на экране:');
+    if (isButtonBlocked(b)) return buildSnapshot(`🚫 «${labelOf(b)}» неактивна. Вот что на экране:`);
+    const label = labelOf(b);
+    b.click();
+    // Binance почти всегда переспрашивает окном (галочка + «Подтвердить») —
+    // его кнопки придут следующим сообщением, нажимать их можно прямо из Telegram
+    await waitFor(() => findBlockingDialog(), 2500);
+    await sleep(300);
+    return buildSnapshot(`✅ Нажал «${label}».`);
+}
+
+async function handleCommand(msg) {
+    if (!ui) return { text: '⚠️ Панель на этой странице ещё не загрузилась, попробуйте через пару секунд.' };
+    await ui.ready;
+    switch (msg.action) {
+        case 'status':
+            return { text: buildStatusMessage(), keyboard: KB_RESUME };
         case 'stop':
             stopMonitoring('Остановлено командой из Telegram');
-            return tgSend('⏹ Мониторинг остановлен.');
-        case 'status':
-            return tgSend(buildStatusMessage());
-        case 'help':
-            return tgSend(TG_HELP);
+            return { text: '⏹ Мониторинг остановлен.', keyboard: [[btn('▶️ Продолжить', 'c:resume')]] };
+        case 'price':
+            return cmdPrice(msg.text);
+        case 'amount':
+            return cmdAmount(msg.text);
+        case 'resume_try':
+            return tryResumeInPlace();
+        case 'screen':
+            return buildSnapshot();
+        case 'ui_click':
+            return clickFromSnapshot(msg.snap, msg.idx);
+        case 'order':
+            return orderSummaryMessage();
+        case 'paid':
+        case 'cancel':
+            return confirmOrderAction(msg.action);
+        case 'paid_do':
+        case 'cancel_do':
+            return doOrderAction(msg.action === 'paid_do' ? 'paid' : 'cancel');
+        case 'chat':
+            return chatHistoryMessage();
+        case 'msg':
+            return sendChatText(msg.text);
+        case 'chat_file':
+            return sendChatFile(msg.file, msg.caption);
         default:
-            return tgSend(`Не знаю команду «${text}».\n\n${TG_HELP}`);
+            return { text: `Неизвестное действие: ${msg.action}` };
     }
 }
 
-async function telegramCommandLoop() {
-    if (commandLoopRunning) return;
-    commandLoopRunning = true;
-    const pollToken = Math.random().toString(36).slice(2);
-    let webhookCleared = false;
-    await loadHandledIds();
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg?.type !== 'cmd') return false;
+    handleCommand(msg).then(sendResponse, e => sendResponse({ text: `⚠️ Ошибка на странице: ${e.message}` }));
+    return true;
+});
 
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-        try {
-            const { token, chatId } = await tgGetConfig();
-            if (!token || !chatId) { await sleep(15000); continue; }
-            if (!await acquirePollLock(pollToken)) { await sleep(5000); continue; }
+// ===== Объявления, на которых споткнулись =====
+let skipAds = {};
 
-            if (!webhookCleared) {
-                await tgDeleteWebhook(token);
-                await tgEnsureMenu(token);
-                webhookCleared = true;
-            }
-
-            const offset = await tgEnsureOffset(token);
-            // Бот только наш, поэтому обычный long poll: ответ приходит сразу,
-            // как только написали, а в тишине соединение висит до 25 секунд.
-            const updates = await tgPollUpdates(token, offset, TG_LONG_POLL_SEC);
-
-            for (const u of updates) {
-                // Подтверждаем всё подряд: чужих читателей у бота нет.
-                // Сообщения не из нашего чата игнорируем — писать боту может кто угодно.
-                await saveOffset(token, u.update_id + 1);
-                const msg = u.message;
-                const text = (msg?.text || '').trim();
-                if (!text || String(msg.chat?.id) !== String(chatId)) continue;
-                // Команды, пролежавшие в очереди (вкладка была закрыта), не выполняем
-                const ageSec = Date.now() / 1000 - (msg.date || 0);
-                if (ageSec > TG_MAX_CMD_AGE_SEC) {
-                    console.log('[P2P Monitor] TG: пропускаю старую команду', text, Math.round(ageSec) + 'с');
-                    continue;
-                }
-
-                const action = classifyMessage(text);
-                if (action === null) continue;
-                if (handledIds.has(u.update_id)) continue;
-                await rememberHandled(u.update_id);
-
-                console.log('[P2P Monitor] TG команда:', text);
-                await handleTelegramCommand(action, text);
-            }
-        } catch (e) {
-            // 409 = кто-то ещё читает этого бота. Не шумим и уступаем.
-            const conflict = e.errorCode === 409;
-            if (!conflict) console.warn('[P2P Monitor] TG poll:', e.message || e);
-            await sleep(conflict ? 30000 : 5000);
-        }
-    }
+async function loadSkipAds() {
+    const { p2pSkipAds } = await getStorage(['p2pSkipAds']);
+    const now = Date.now();
+    skipAds = Object.fromEntries(Object.entries(p2pSkipAds || {}).filter(([, until]) => until > now));
 }
 
-// После перехода на страницу объявлений поднимаем мониторинг сами
-async function resumeAfterNavigation() {
-    const { p2pResumeOnLoad } = await getStorage(['p2pResumeOnLoad']);
-    if (!p2pResumeOnLoad) return;
-    await setStorage({ p2pResumeOnLoad: false });
+async function skipAd(key) {
+    if (!key) return;
+    skipAds[key] = Date.now() + SKIP_AD_MS;
+    await setStorage({ p2pSkipAds: skipAds });
+}
 
-    const table = await waitFor(() => document.querySelector(selectors.row), 20000);
-    if (!table) {
-        await tgSend('⚠️ Вернулся на страницу объявлений, но таблица так и не загрузилась');
-        return;
-    }
-
-    const res = ui.startMonitoring();
-    await tgSend(res.ok
-        ? `▶️ Мониторинг возобновлён\n${res.summary}`
-        : `⚠️ Не удалось возобновить: ${res.reason}`);
+// Защита от цикла «поймал — не вышло — вернулся — поймал то же самое»
+async function takeRecoveryBudget() {
+    const { p2pRecoveries = [] } = await getStorage(['p2pRecoveries']);
+    const recent = p2pRecoveries.filter(ts => Date.now() - ts < 10 * 60 * 1000);
+    if (recent.length >= MAX_RECOVERIES) return false;
+    recent.push(Date.now());
+    await setStorage({ p2pRecoveries: recent });
+    return true;
 }
 
 // Снимок строки делаем до клика: после него React перерисовывает таблицу
@@ -535,7 +550,7 @@ function collectOfferInfo(row) {
     };
 }
 
-function buildOrderMessage({ ok, offer, criteria, filledAmount, reason, paymentUsed }) {
+function buildOrderMessage({ ok, offer, criteria, filledAmount, reason, paymentUsed, recovering }) {
     const fmt = n => Number(n).toLocaleString('uk-UA');
     const range = criteria.maxAmount
         ? `${fmt(criteria.minAmount)} – ${fmt(criteria.maxAmount)} UAH`
@@ -567,24 +582,16 @@ function buildOrderMessage({ ok, offer, criteria, filledAmount, reason, paymentU
         lines.push(
             `Причина: ${reason}`,
             filledAmount
-                ? `Сумма вписана в форму: ${filledAmount} UAH, но подтверждение не прошло`
+                ? `Сумма вписана в форму: ${filledAmount} UAH, но ордер не открылся`
                 : 'Сумма в форму не вписана',
-            'Мониторинг остановлен — нужно вмешаться вручную.'
+            recovering
+                ? '↩️ Объявление пропускаю на 10 мин, возвращаюсь к списку — мониторинг продолжится сам.'
+                : 'Мониторинг остановлен — нужно вмешаться.'
         );
     }
 
-    lines.push(`Время: ${new Date().toLocaleString('ru-RU')}`, '', 'Продолжить мониторинг: /resume');
+    lines.push(`Время: ${new Date().toLocaleString('ru-RU')}`);
     return lines.join('\n');
-}
-
-// Уведомляем только в режиме автоподтверждения: в остальных случаях
-// пользователь сидит у экрана и всё видит в статусе панели.
-async function notifyTelegram(payload, statusSpan) {
-    if (!ui?.autoConfirmInput?.checked) return;
-    const res = await tgSend(buildOrderMessage(payload));
-    if (!res.ok && statusSpan) {
-        statusSpan.textContent += ` (Telegram: ${res.reason || 'не отправлено'} ❌)`;
-    }
 }
 
 function paymentText(el) {
@@ -649,10 +656,70 @@ async function ensurePaymentMethod(form, wanted, offer) {
         : { ok: false, reason: `клик по ${wanted} не переключил способ оплаты (осталось «${paymentText(selectedEl())}»)` };
 }
 
+// Ордер не получился. Если виновато само объявление (ушло, сменилось, нет Monobank) —
+// пропускаем его и возвращаемся к мониторингу. Если Binance показал окно, которое
+// мы не узнаём, ничего не нажимаем: шлём его в Telegram с кнопками.
+async function onOrderFailed({ reason, dialog, adProblem, offer, criteria, rowKey, filledAmount, paymentUsed, statusSpan, auto }) {
+    const dialogText = dialog ? cleanText(dialog.innerText, 400).replace(/\n/g, ' ') : '';
+    const fullReason = dialogText ? `${reason}: «${dialogText}»` : reason;
+
+    if (dialog && !AD_GONE_RE.test(dialogText)) {
+        statusSpan.textContent = `Binance показал окно — нужно решение: ${dialogText.slice(0, 80)}`;
+        const snap = buildSnapshot('🟡 Binance P2P: после попытки ордера открылось окно, которое я не узнаю. Ничего не нажимал.');
+        snap.keyboard.push(...KB_RESUME);
+        await tgSend(snap.text, snap.keyboard);
+        return;
+    }
+
+    if (adProblem) await skipAd(rowKey);
+    if (dialog) {
+        await dismissDialog(dialog);
+        await sleep(800);
+    }
+    // Если после всего Binance всё-таки открыл ордер — никуда не уходим
+    if (isOrderPage()) {
+        statusSpan.textContent = 'Ордер всё-таки создан';
+        await tgSend(`🟢 Binance P2P: после окна «${dialogText || reason}» ордер всё-таки открылся.`);
+        return;
+    }
+
+    // Автовозврат: при автоподтверждении (человека рядом нет) или если Binance
+    // прямо сказал, что объявление недоступно
+    const recovering = adProblem && (auto || !!dialog) && await takeRecoveryBudget();
+    statusSpan.textContent = `Ордер не создан: ${fullReason.slice(0, 120)} ❌${recovering ? ' — возвращаюсь к списку' : ''}`;
+
+    if (auto || recovering) {
+        const text = buildOrderMessage({ ok: false, offer, criteria, reason: fullReason, filledAmount, paymentUsed, recovering })
+            + (adProblem && !recovering && (auto || dialog) ? '\n\n⚠️ Слишком много неудачных попыток за 10 минут — остановился.' : '');
+        await tgSend(text, recovering ? null : KB_RESUME);
+    }
+
+    if (recovering) {
+        // Полная перезагрузка списка надёжнее, чем закрывать форму и чистить состояние React
+        await bg({ type: 'resume_self' });
+    }
+}
+
 async function autoFillOrder({ buyBtn, rowKey, amount, sampleText, statusSpan, offer, criteria }) {
+    orderFlowBusy = true;
+    try {
+        await autoFillOrderInner({ buyBtn, rowKey, amount, sampleText, statusSpan, offer, criteria });
+    } finally {
+        orderFlowBusy = false;
+    }
+}
+
+async function autoFillOrderInner({ buyBtn, rowKey, amount, sampleText, statusSpan, offer, criteria }) {
+    const auto = !!ui?.autoConfirmInput?.checked;
+    const fail = (reason, extra = {}) =>
+        onOrderFailed({ reason, offer, criteria, rowKey, statusSpan, auto, ...extra });
+
     buyBtn.click();
 
-    const form = await waitFor(() => {
+    const opened = await waitFor(() => {
+        // Вместо формы может выскочить «объявление в офлайн-режиме» и т.п.
+        const dialog = findBlockingDialog();
+        if (dialog) return { dialog };
         // React мог перерисовать строку — ищем её заново по data-row-key
         const row = rowKey
             ? document.querySelector(`tr[data-row-key="${CSS.escape(rowKey)}"]`)
@@ -663,35 +730,27 @@ async function autoFillOrder({ buyBtn, rowKey, amount, sampleText, statusSpan, o
             : document.querySelector(selectors.orderForm);
         // Сама <tr> появляется раньше своего содержимого: ждём поле суммы,
         // иначе следующие шаги читают полупустую форму
-        return candidate?.querySelector(selectors.orderAmount) ? candidate : null;
-    });
+        return candidate?.querySelector(selectors.orderAmount) ? { form: candidate } : null;
+    }, 6000);
 
-    if (!form) {
-        statusSpan.textContent = 'Форма ордера не открылась ❌';
-        await notifyTelegram({ ok: false, offer, criteria, reason: 'форма ордера не открылась' }, statusSpan);
-        return;
-    }
+    if (!opened) return fail('форма ордера не открылась', { adProblem: true });
+    if (opened.dialog) return fail('вместо формы Binance показал окно', { dialog: opened.dialog, adProblem: true });
+    const form = opened.form;
 
     // Сначала способ оплаты: его переключение перерисовывает форму и может
     // сбросить уже введённую сумму
     const payment = await ensurePaymentMethod(form, PREFERRED_PAYMENT, offer);
-    if (!payment.ok && ui?.autoConfirmInput?.checked) {
-        statusSpan.textContent = `Ордер не создан: ${payment.reason} ❌`;
-        await notifyTelegram({ ok: false, offer, criteria, reason: payment.reason }, statusSpan);
-        return;
+    if (!payment.ok && auto) {
+        return fail(payment.reason, { adProblem: true, dialog: findBlockingDialog() });
     }
 
     const input = await waitFor(() => form.querySelector(selectors.orderAmount));
-    if (!input) {
-        statusSpan.textContent = 'Поле суммы в форме не найдено ❌';
-        await notifyTelegram({ ok: false, offer, criteria, reason: 'поле суммы в форме не найдено' }, statusSpan);
-        return;
-    }
+    if (!input) return fail('поле суммы в форме не найдено', { adProblem: true, dialog: findBlockingDialog() });
 
     const filled = formatAmountForInput(amount, sampleText);
     setInputValue(input, filled);
 
-    if (!ui?.autoConfirmInput?.checked) {
+    if (!auto) {
         statusSpan.textContent = payment.ok
             ? `Форма заполнена: ${filled} UAH — подтвердите вручную`
             : `Форма заполнена: ${filled} UAH, но ${payment.reason} — проверьте оплату вручную`;
@@ -699,25 +758,49 @@ async function autoFillOrder({ buyBtn, rowKey, amount, sampleText, statusSpan, o
     }
 
     const confirmBtn = await waitFor(() => {
-        const btn = form.querySelector(selectors.orderConfirm);
-        return btn && !isButtonBlocked(btn) ? btn : null;
+        const b = form.querySelector(selectors.orderConfirm);
+        return b && !isButtonBlocked(b) ? b : null;
     });
 
     if (!confirmBtn) {
-        statusSpan.textContent = `Форма заполнена: ${filled} UAH — кнопка подтверждения неактивна ❌`;
-        await notifyTelegram({
-            ok: false, offer, criteria, filledAmount: filled,
-            paymentUsed: payment.current,
-            reason: 'кнопка подтверждения так и не стала активной'
-        }, statusSpan);
-        return;
+        return fail('кнопка подтверждения так и не стала активной', {
+            adProblem: true, filledAmount: filled, paymentUsed: payment.current, dialog: findBlockingDialog()
+        });
     }
 
     confirmBtn.click();
-    statusSpan.textContent = `Ордер подтверждён: ${filled} UAH`;
-    await notifyTelegram({
-        ok: true, offer, criteria, filledAmount: filled, paymentUsed: payment.current
-    }, statusSpan);
+    statusSpan.textContent = `Подтверждаю ордер: ${filled} UAH...`;
+
+    // Успех = Binance увёл на страницу ордера. Окно вместо этого = отказ.
+    const outcome = await waitFor(() => {
+        if (isOrderPage()) return { order: true };
+        const dialog = findBlockingDialog();
+        return dialog ? { dialog } : null;
+    }, 12000, 150);
+
+    if (outcome?.order) {
+        statusSpan.textContent = `Ордер создан: ${filled} UAH`;
+        await tgSend(buildOrderMessage({
+            ok: true, offer, criteria, filledAmount: filled, paymentUsed: payment.current
+        }));
+        return;
+    }
+    if (outcome?.dialog) {
+        return fail('Binance не принял ордер', {
+            dialog: outcome.dialog, adProblem: true, filledAmount: filled, paymentUsed: payment.current
+        });
+    }
+
+    // Ни страницы ордера, ни окна. Возможно, ордер всё же создан — автоматом
+    // ничего не делаем, чтобы не купить дважды.
+    statusSpan.textContent = `Нажал «Купить», но страница ордера не открылась — проверьте вручную ⚠️`;
+    const snap = buildSnapshot(
+        '🟡 Binance P2P: нажал подтверждение ордера, но за 12 с не открылась ни страница ордера, ни окно с ошибкой.\n' +
+        `Сумма: ${filled} UAH, продавец: ${offer.nickname}, курс: ${offer.price}.\n` +
+        'Проверьте в приложении Binance, есть ли активный ордер, прежде чем продолжать.'
+    );
+    snap.keyboard.push(...KB_RESUME);
+    await tgSend(snap.text, snap.keyboard);
 }
 
 function playBeep() {
@@ -738,10 +821,12 @@ function playBeep() {
 
 function runMonitoringStep(targetPrice, minAmount, maxAmount, statusSpan) {
     const rows = Array.from(document.querySelectorAll(selectors.row)).slice(0, 5);
-
-    let found = false;
+    const now = Date.now();
 
     for (let i = 0; i < rows.length; i++) {
+        const rowKey = rows[i].getAttribute('data-row-key');
+        if (rowKey && skipAds[rowKey] > now) continue;
+
         const priceEl     = rows[i].querySelector(selectors.price);
         const amountEl    = rows[i].querySelector(selectors.amount);
         const amountMaxEl = rows[i].querySelector(selectors.amountMax);
@@ -771,9 +856,6 @@ function runMonitoringStep(targetPrice, minAmount, maxAmount, statusSpan) {
             amountOk = amount >= minAmount && amount <= maxAmount;
         }
 
-        // ← Вот ключевой лог
-        // logOffer(i, price, amount, priceOk, amountOk, targetPrice, minAmount, maxAmount);
-
         if (priceOk && amountOk) {
             statusSpan.textContent =
                 `Найдено: ₴${price.toFixed(2)}, ордер на ${orderAmount} UAH (лимиты ${amount} – ${offerMax})`;
@@ -786,7 +868,7 @@ function runMonitoringStep(targetPrice, minAmount, maxAmount, statusSpan) {
                     stopMonitoring(`Оформляем ордер: ₴${price.toFixed(2)}, ${orderAmount} UAH`);
                     autoFillOrder({
                         buyBtn,
-                        rowKey: rows[i].getAttribute('data-row-key'),
+                        rowKey,
                         amount: orderAmount,
                         sampleText: amountEl.textContent,
                         statusSpan,
@@ -808,15 +890,481 @@ function runMonitoringStep(targetPrice, minAmount, maxAmount, statusSpan) {
                     );
                 }
             }, 10000);
-
-            found = true;
-            break;
+            return;
         }
     }
+}
 
-    if (!found) {
-        // console.log('[P2P Monitor] Подходящих предложений в топ-5 нет');
+// ===== Страница ордера =====
+let orderMode = null;   // { orderNo, relay }
+
+function orderNoFromUrl() {
+    try {
+        const u = new URL(location.href);
+        return u.searchParams.get('orderNo') || (u.pathname.match(/(\d{10,})/) || [])[1] || '';
+    } catch (e) {
+        return '';
     }
+}
+
+function findOrderButton(kind) {
+    const dlg = findBlockingDialog();
+    const scope = orderContainer() || document;
+    const b = findButtonByText(kind === 'paid' ? PAID_RE : CANCEL_RE, scope);
+    // Кнопки внутри открытого окна — это уже не «кнопка на странице»
+    return b && !(dlg && dlg.contains(b)) ? b : null;
+}
+
+// Левая часть страницы ордера: сумма, реквизиты, кнопки — без чата и без нашей панели
+// Проверено на живой странице ордера (2026-12-21): левая колонка — div.pc:w-[588px],
+// в ней подпись «Номер ордера». Поднимаемся от неё, пока следующий предок не захватит чат.
+function findTextElement(re) {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = walker.nextNode())) {
+        if (re.test(n.textContent.trim()) && !inPanel(n.parentElement)) return n.parentElement;
+    }
+    return null;
+}
+
+function orderContainer() {
+    const anchor = findTextElement(/^(Номер ордера|Номер ордеру|Order number)$/i)
+        || findButtonByText(PAID_RE) || findButtonByText(CANCEL_RE);
+    if (!anchor) return null;
+    const chatInput = findChatInput();
+    let el = anchor;
+    while (el.parentElement && el.parentElement !== document.body) {
+        const p = el.parentElement;
+        if ((chatInput && p.contains(chatInput)) || p.querySelector('.monitoring-panel')) break;
+        if ((p.innerText || '').length > 5000) break;
+        el = p;
+    }
+    return el;
+}
+
+function orderSummaryMessage(header = '') {
+    const box = orderContainer();
+    // После деталей ордера Binance рисует рекламу («Получайте награды…», «Конвертируйте…»)
+    // На активном ордере после кнопок идёт «FAQ по P2P-торговле», а заголовок иногда
+    // приходит непереведённым ключом вида «c2c-ui-orderDetail-pay-within-v2» — убираем
+    const cutAds = t => t
+        .split(/\n(?=Получайте награды|Отримуйте винагороди|Earn rewards|Конвертируйте|Конвертуйте|Convert |FAQ)/)[0]
+        .split('\n').filter(l => !/^\s*c2c[-_][\w-]+\s*$/i.test(l)).join('\n');
+    const text = box
+        ? cleanText(cutAds(box.innerText), 3000)
+        : cleanText(document.querySelector('main')?.innerText || '', 2500) || '(не удалось прочитать страницу ордера)';
+    const keyboard = [
+        [btn('💸 Я оплатил', 'c:paid'), btn('❌ Отменить ордер', 'c:cancel')],
+        [btn('💬 Чат', 'c:chat'), btn('🪟 Экран', 'c:screen'), btn('🔄 Обновить', 'c:order')]
+    ];
+    return {
+        text: `${header || `🧾 Ордер ${orderMode?.orderNo || orderNoFromUrl()}`}\n\n${text}\n\n` +
+            'Напишите сюда текст — он уйдёт продавцу в чат. Фото/файл — тоже.',
+        keyboard
+    };
+}
+
+async function enterOrderMode() {
+    const orderNo = orderNoFromUrl();
+    if (orderMode && orderMode.orderNo === orderNo) return;
+    leaveOrderMode();
+    const mode = { orderNo, relay: null, timer: null };
+    orderMode = mode;
+
+    // Ждём, пока страница дорисуется: кнопки ордера или поле чата
+    await waitFor(() => findButtonByText(PAID_RE) || findButtonByText(CANCEL_RE) || findChatInput(), 20000, 300);
+    if (orderMode !== mode) return;
+
+    // Один раз на ордер: при перезагрузке страницы не повторяемся
+    const { p2pNotifiedOrders = [] } = await getStorage(['p2pNotifiedOrders']);
+    if (!orderNo || !p2pNotifiedOrders.includes(orderNo)) {
+        const summary = orderSummaryMessage(`🧾 Открыт ордер ${orderNo || ''}`);
+        await tgSend(summary.text, summary.keyboard);
+        if (orderNo) await setStorage({ p2pNotifiedOrders: [...p2pNotifiedOrders, orderNo].slice(-30) });
+    }
+
+    // Чат могут перерисовать (или он появится позже) — переподключаемся
+    mode.status = orderStatus();
+    mode.timer = setInterval(() => {
+        ensureChatRelay(mode);
+        watchOrderPage(mode);
+    }, 3000);
+    ensureChatRelay(mode, true);
+}
+
+// Статус ордера = заголовок над «Номер ордера» + какие кнопки есть.
+// В заголовке тикает таймер («Оставшееся время 12:34»), поэтому цифры в ключе не учитываем.
+// Иногда Binance отдаёт заголовок непереведённым ключом (c2c-ui-orderDetail-…) — тогда
+// судим по кнопкам.
+const ORDER_DONE_RE = /исполнен|завершен|приобрели|виконано|завершено|completed|purchased/i;
+const ORDER_CANCELLED_RE = /отмен|скасован|cancel/i;
+
+function orderStatus() {
+    const box = orderContainer();
+    if (!box) return null;
+    const lines = (box.innerText || '').split('\n').map(l => l.trim()).filter(Boolean);
+    const i = lines.findIndex(l => /^(Номер ордера|Номер ордеру|Order number)$/i.test(l));
+    let head = i > 0 ? lines[i - 1] : '';
+    if (/^c2c[-_]/i.test(head)) head = '';
+    const paid = !!findOrderButton('paid');
+    const cancel = !!findOrderButton('cancel');
+    const label = head
+        || (paid ? 'Ожидает вашей оплаты' : cancel ? 'Ожидает действий продавца' : 'Статус не распознан');
+    return { key: `${label.replace(/\d+/g, '#')}|${paid}|${cancel}`, label, paid, cancel };
+}
+
+// Раз в 3 с на странице ордера: сменился статус — пишем; появилось новое окно Binance —
+// шлём его текст и кнопки (те, что уже показали через /screen или «Я оплатил», не повторяем)
+async function watchOrderPage(mode) {
+    if (orderMode !== mode || mode.watching) return;
+    mode.watching = true;
+    try {
+        const dlg = findBlockingDialog();
+        if (dlg && dlg !== lastShownDialog) {
+            const snap = buildSnapshot(`🪟 Binance показал окно (ордер …${(mode.orderNo || '').slice(-6)}):`);
+            await tgSend(snap.text, snap.keyboard);
+        }
+        if (!dlg) lastShownDialog = null;
+
+        const st = orderStatus();
+        if (!st || !mode.status) { mode.status = mode.status || st; return; }
+        if (st.key === mode.status.key) return;
+        mode.status = st;
+
+        const done = ORDER_DONE_RE.test(st.label) && !st.paid;
+        const cancelled = !done && ORDER_CANCELLED_RE.test(st.label) && !st.paid && !st.cancel;
+        const icon = done ? '✅' : cancelled ? '❌' : '🔄';
+        const keyboard = done || cancelled
+            ? [[btn('▶️ Продолжить мониторинг', 'c:resume'), btn('🧾 Ордер', 'c:order')]]
+            : [[btn('🧾 Ордер', 'c:order'), btn('💬 Чат', 'c:chat'), btn('🪟 Экран', 'c:screen')]];
+        await tgSend(`${icon} Ордер …${(mode.orderNo || '').slice(-6)}: ${st.label}`, keyboard);
+    } finally {
+        mode.watching = false;
+    }
+}
+
+function leaveOrderMode() {
+    if (!orderMode) return;
+    clearInterval(orderMode.timer);
+    orderMode.relay?.observer.disconnect();
+    orderMode = null;
+}
+
+// ===== Чат ордера =====
+// Разметки чата Binance мы не знаем, поэтому опираемся на устойчивые вещи:
+// поле ввода (textarea с плейсхолдером), прокручиваемый список рядом с ним,
+// а «чьё сообщение» определяем по геометрии: мои пузыри прижаты вправо.
+function findChatInput() {
+    // Проверено: <textarea class="bn-textarea-input" placeholder="Введите сообщение здесь">
+    const exact = Array.from(document.querySelectorAll('textarea.bn-textarea-input'))
+        .find(el => isVisible(el) && !inPanel(el));
+    if (exact) return exact;
+    const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"]'))
+        .filter(el => isVisible(el) && !inPanel(el));
+    const hint = el => `${el.getAttribute('placeholder') || ''} ${el.getAttribute('aria-label') || ''} ${el.dataset?.placeholder || ''}`;
+    return cands.find(el => /сообщ|повідом|message|чат|chat|введите|type/i.test(hint(el)))
+        || cands.find(el => el.tagName === 'TEXTAREA')
+        || null;
+}
+
+const isScrollable = el => {
+    const oy = getComputedStyle(el).overflowY;
+    return oy === 'auto' || oy === 'scroll';
+};
+
+// Проверено: лента — div.flex-col-reverse с overflow-auto, на 10 уровней выше поля ввода.
+// Рядом лежит скрытая (visibility:hidden) прокручиваемая панель смайликов — её нельзя путать с лентой.
+function findChatList(input) {
+    let anc = input.parentElement;
+    for (let depth = 0; anc && depth < 14; depth++, anc = anc.parentElement) {
+        const cands = Array.from(anc.querySelectorAll('div, ul, section')).filter(el =>
+            !el.contains(input) && el.clientHeight >= 120 && isScrollable(el) && isVisible(el)
+        );
+        if (!cands.length) continue;
+        // Пузыри сообщений Binance — точный признак ленты
+        const withBubbles = cands.find(el => el.querySelector('.bg-ChatBubble, .bg-ChatBubble2'));
+        if (withBubbles) return withBubbles;
+        const reversed = cands.find(el => getComputedStyle(el).flexDirection === 'column-reverse');
+        if (reversed) return reversed;
+        return cands.sort((a, b) => b.clientHeight * b.clientWidth - a.clientHeight * a.clientWidth)[0];
+    }
+    return null;
+}
+
+const TIME_RE = /(^|\s)\d{1,2}:\d{2}(:\d{2})?(\s?(AM|PM))?(?=\s|$)/gi;
+
+function messageRows(list) {
+    let root = list;
+    while (root.children.length === 1) root = root.children[0];
+    let rows = Array.from(root.children);
+    // Сообщения могут быть сгруппированы по дням: тогда раскрываем группы
+    if (rows.length <= 3 && rows.some(r => r.children.length > 3)) {
+        rows = rows.flatMap(r => (r.children.length > 3 ? Array.from(r.children) : [r]));
+    }
+    // У Binance лента flex-col-reverse: в DOM новые сообщения идут ПЕРВЫМИ.
+    // Приводим к хронологическому порядку, на нём держится поиск новых сообщений.
+    if (getComputedStyle(root).flexDirection === 'column-reverse') rows.reverse();
+    return rows;
+}
+
+function sideOf(row, listRect) {
+    // Проверено: мой пузырь — .bg-ChatBubble2, продавца — .bg-ChatBubble,
+    // системные («Ваш платеж получен», дата) — по центру, без этих классов
+    if (row.querySelector('.bg-ChatBubble2')) return 'me';
+    if (row.querySelector('.bg-ChatBubble')) return 'them';
+    if (row.querySelector('.justify-center')) return 'system';
+    let left = Infinity;
+    let right = -Infinity;
+    row.querySelectorAll('*').forEach(el => {
+        const hasText = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim());
+        if (!hasText && el.tagName !== 'IMG') return;
+        const r = el.getBoundingClientRect();
+        if (!r.width) return;
+        left = Math.min(left, r.left);
+        right = Math.max(right, r.right);
+    });
+    if (left === Infinity) return 'them';
+    const gapL = left - listRect.left;
+    const gapR = listRect.right - right;
+    const w = listRect.width || 1;
+    if (gapL > w * 0.12 && gapR > w * 0.12 && Math.abs(gapL - gapR) < w * 0.1) return 'system';
+    return gapL > gapR ? 'me' : 'them';
+}
+
+function extractMessages(list) {
+    const listRect = list.getBoundingClientRect();
+    return messageRows(list).map(row => {
+        const text = cleanText(row.innerText, 2000).replace(TIME_RE, ' ').replace(/[ \t]+/g, ' ').trim();
+        const images = Array.from(row.querySelectorAll('img'))
+            .filter(img => img.getBoundingClientRect().width >= 80 || img.naturalWidth >= 160)
+            .map(img => img.currentSrc || img.src)
+            .filter(Boolean);
+        if (!text && !images.length) return null;
+        if (CHAT_SERVICE_RE.test(text)) return null;
+        const side = sideOf(row, listRect);
+        // В ключе нет стороны: геометрия «чьё сообщение» может поменяться при ресайзе,
+        // а ключ — нет, иначе старые сообщения прилетали бы повторно
+        return { text, images, side, key: `${text}|${images.join(',')}` };
+    }).filter(Boolean);
+}
+
+// Новые сообщения: всё, что после последнего известного. Если список перерисовали
+// целиком и опору не нашли — берём то, чего раньше не было.
+function diffMessages(prev, cur) {
+    if (!prev.length) return cur;
+    const last = prev[prev.length - 1].key;
+    const before = prev.length > 1 ? prev[prev.length - 2].key : null;
+    for (let i = cur.length - 1; i >= 0; i--) {
+        if (cur[i].key === last && (before === null || i === 0 || cur[i - 1].key === before)) {
+            return cur.slice(i + 1);
+        }
+    }
+    const known = new Set(prev.map(m => m.key));
+    return cur.filter(m => !known.has(m.key)).slice(-5);
+}
+
+const SIDE_LABEL = { them: '💬 Продавец', system: 'ℹ️ Binance', me: '↗️ Вы' };
+
+async function forwardImage(src, caption) {
+    try {
+        const blob = await (await fetch(src)).blob();
+        const dataUrl = await new Promise((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => resolve(r.result);
+            r.onerror = reject;
+            r.readAsDataURL(blob);
+        });
+        return bg({ type: 'tg_photo', dataUrl, caption });
+    } catch (e) {
+        // CORS — пусть качает фон
+        return bg({ type: 'tg_photo', src, caption });
+    }
+}
+
+// Разделители дат в ленте («Сегодня», «2026-12-20») — не сообщения
+// Служебные строки вверху ленты — не сообщения (проверено на активном ордере)
+const CHAT_SERVICE_RE = /^(нажмите, чтобы|добро пожаловать в новый чат|сообщения о новых ордерах|натисніть, щоб|ласкаво просимо|tap to|click to|welcome to)/i;
+const DATE_SEPARATOR_RE = /^(сегодня|вчера|сьогодні|вчора|today|yesterday|\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}([./]\d{2,4})?)$/i;
+
+async function forwardMessages(msgs) {
+    for (const m of msgs) {
+        // Свои сообщения не пересылаем: они либо из Telegram, либо набраны у компьютера
+        if (m.side === 'me') continue;
+        if (m.side === 'system' && DATE_SEPARATOR_RE.test(m.text)) continue;
+        const head = `${SIDE_LABEL[m.side]}${orderMode?.orderNo ? ` (ордер …${orderMode.orderNo.slice(-6)})` : ''}`;
+        if (m.text) await tgSend(`${head}:\n${m.text}`);
+        for (const src of m.images) await forwardImage(src, m.text ? '' : head);
+    }
+}
+
+function ensureChatRelay(mode, first = false) {
+    if (orderMode !== mode) return;
+    const r = mode.relay;
+    if (r && r.list.isConnected && isVisible(r.list)) return;
+    r?.observer.disconnect();
+    mode.relay = null;
+
+    const input = findChatInput();
+    const list = input && findChatList(input);
+    if (!list) {
+        if (first) console.warn('[P2P Monitor] Чат ордера не найден');
+        return;
+    }
+
+    const relay = { list, observer: null, prev: extractMessages(list), timer: null };
+    relay.observer = new MutationObserver(() => {
+        clearTimeout(relay.timer);
+        relay.timer = setTimeout(() => {
+            if (orderMode !== mode || mode.relay !== relay) return;
+            const cur = extractMessages(list);
+            const fresh = diffMessages(relay.prev, cur);
+            relay.prev = cur;
+            if (fresh.length) forwardMessages(fresh);
+        }, 500);
+    });
+    relay.observer.observe(list, { childList: true, subtree: true, characterData: true });
+    mode.relay = relay;
+    console.log('[P2P Monitor] Чат ордера подключён, сообщений:', relay.prev.length);
+
+    // При первом подключении показываем, что продавец уже успел написать (часто — реквизиты)
+    if (first && relay.prev.some(m => m.side !== 'me')) {
+        const recent = relay.prev.slice(-6)
+            .map(m => `${SIDE_LABEL[m.side]}: ${m.text || '[изображение]'}`).join('\n\n');
+        tgSend(`💬 Чат ордера подключён. Последние сообщения:\n\n${recent}`);
+    }
+}
+
+function chatHistoryMessage() {
+    if (!orderMode?.relay) {
+        return buildSnapshot('⚠️ Чат на странице не нашёл. Вот что на экране:');
+    }
+    const msgs = extractMessages(orderMode.relay.list).slice(-12);
+    if (!msgs.length) return { text: '💬 В чате пока пусто.' };
+    return {
+        text: '💬 Последние сообщения:\n\n' + msgs.map(m => `${SIDE_LABEL[m.side]}: ${m.text || '[изображение]'}`).join('\n\n')
+    };
+}
+
+function findSendButton(input) {
+    let anc = input.parentElement;
+    for (let depth = 0; anc && depth < 4; depth++, anc = anc.parentElement) {
+        const cands = Array.from(anc.querySelectorAll('button, [role="button"], svg'))
+            .map(el => (el.tagName.toLowerCase() === 'svg' ? el.closest('button, [role="button"], div, span') : el))
+            .filter(el => el && !el.contains(input) && isVisible(el) && !el.querySelector('input[type="file"]'));
+        const named = cands.find(el => /отправ|надісл|send/i.test(labelOf(el)));
+        if (named) return named;
+        // иконка «отправить» обычно последняя справа от поля
+        const inputRight = input.getBoundingClientRect().right;
+        const right = cands.filter(el => el.getBoundingClientRect().left >= inputRight - 5);
+        if (right.length) return right[right.length - 1];
+    }
+    return null;
+}
+
+const readInput = el => (el.isContentEditable ? el.innerText : el.value) || '';
+
+async function sendChatText(text) {
+    if (!text.trim()) return { text: 'Пустое сообщение — нечего отправлять.' };
+    const input = findChatInput();
+    if (!input) return buildSnapshot('⚠️ Поле чата на странице не нашёл — сообщение не отправлено. Экран:');
+
+    if (input.isContentEditable) {
+        input.focus();
+        document.execCommand('selectAll', false);
+        document.execCommand('insertText', false, text);
+    } else {
+        setInputValue(input, text);
+    }
+    await sleep(200);
+
+    const enter = type => input.dispatchEvent(new KeyboardEvent(type, {
+        key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+    }));
+    enter('keydown'); enter('keypress'); enter('keyup');
+    let sent = await waitFor(() => !readInput(input).trim(), 1500);
+
+    if (!sent) {
+        const sendBtn = findSendButton(input);
+        if (sendBtn) {
+            sendBtn.click();
+            sent = await waitFor(() => !readInput(input).trim(), 2500);
+        }
+    }
+    return sent
+        ? { text: `✅ Отправлено продавцу: ${text.length > 60 ? text.slice(0, 60) + '…' : text}` }
+        : { text: '⚠️ Текст вписан в поле чата, но отправить не получилось. Проверьте /screen.' };
+}
+
+async function sendChatFile(file, caption) {
+    const input = findChatInput();
+    // Проверено: скрытый input[type=file] (jpg/png/heic/pdf/видео) лежит рядом с полем чата
+    let fileInput = null;
+    for (let anc = input?.parentElement, d = 0; anc && d < 10 && !fileInput; anc = anc.parentElement, d++) {
+        fileInput = anc.querySelector('input[type="file"]');
+    }
+    fileInput = fileInput || document.querySelector('input[type="file"]');
+    if (!fileInput) return buildSnapshot('⚠️ Не нашёл, куда прикрепить файл в чате. Экран:');
+
+    const [head, b64] = file.dataUrl.split(',');
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const mime = file.mime || (head.match(/data:([^;]+)/) || [])[1] || 'image/jpeg';
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], file.name || 'photo.jpg', { type: mime }));
+    fileInput.files = dt.files;
+    fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+    fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+
+    // Binance может показать предпросмотр с кнопкой «Отправить» — покажем его
+    const dlg = await waitFor(() => findBlockingDialog(), 2500);
+    if (caption) await sendChatText(caption);
+    if (dlg) return buildSnapshot('📎 Файл прикреплён, Binance показал окно — подтвердите отправку:');
+    return { text: `📎 Файл «${file.name}» отправлен в чат (проверьте /chat).` };
+}
+
+// ===== Жизненный цикл страницы =====
+// Binance — SPA: на страницу ордера он уходит без перезагрузки, поэтому следим за URL сами
+let lastHref = location.href;
+
+async function announce() {
+    const res = await bg({ type: 'hello', page: pageKind(), monitoring: isMonitoring });
+    if (res?.tabId != null) myTabId = res.tabId;
+    if (res?.resume) resumeAfterLoad(res.resume);
+}
+
+function onUrlChange() {
+    if (isOrderPage()) enterOrderMode(); else leaveOrderMode();
+    announce();
+}
+
+// background попросил запустить мониторинг после загрузки (/resume, автовозврат
+// или страница перезагрузилась сама, пока мониторинг шёл)
+async function resumeAfterLoad(why) {
+    await ui.ready;
+    if (pageKind() !== 'list') {
+        await tgSend(`⚠️ Вместо списка объявлений открылось:\n${location.href.slice(0, 150)}\n` +
+            'Возможно, Binance разлогинил или показал проверку — гляньте на компьютер.', KB_RESUME);
+        return;
+    }
+    // Ждём не просто строки, а строки с ценой и суммой: скелетоны таблицы
+    // появляются раньше данных, и старт на них падал с «таблица не найдена»
+    const ready = await waitFor(() => Array.from(document.querySelectorAll(selectors.row))
+        .some(r => r.querySelector(selectors.price) && r.querySelector(selectors.amount)), 30000, 250);
+    if (!ready) {
+        await tgSend('⚠️ Вернулся на страницу объявлений, но таблица за 30 с так и не загрузилась.', KB_RESUME);
+        return;
+    }
+    const dlg = findBlockingDialog();
+    if (dlg) {
+        const snap = buildSnapshot('⚠️ На странице объявлений открыто окно — мониторинг не запускаю.');
+        await tgSend(snap.text, snap.keyboard);
+        return;
+    }
+    const res = ui.startMonitoring();
+    const lead = why === 'reloaded' ? '🔄 Страница перезагрузилась — мониторинг продолжен' : '▶️ Мониторинг возобновлён';
+    await tgSend(res.ok ? `${lead}\n${res.summary}` : `⚠️ Не удалось возобновить: ${res.reason}`,
+        res.ok ? null : KB_RESUME);
 }
 
 function initializePanel() {
@@ -824,7 +1372,6 @@ function initializePanel() {
     const stopBtn = document.getElementById('stopMonitoring');
     const checkBtn = document.getElementById('checkSelectors');
     const targetPriceInput = document.getElementById('targetPrice');
-    const orderAmountInput = document.getElementById('orderAmount');
     const statusSpan = document.getElementById('status');
     const toggleBtn = document.getElementById('toggleCollapse');
     const panel = document.querySelector('.monitoring-panel');
@@ -855,27 +1402,32 @@ function initializePanel() {
     const tgTestBtn = document.getElementById('testTelegram');
     const tgStatusSpan = document.getElementById('telegramStatus');
 
-    ui = {
-        startBtn, stopBtn, statusSpan, autoFillInput, autoConfirmInput,
-        targetPriceInput, minAmountInput, maxAmountInput
-    };
-
     const syncAutoConfirm = () => {
         autoConfirmInput.disabled = !autoFillInput.checked;
     };
 
+    // Значения полей приходят из storage асинхронно: команды и автостарт ждут ready,
+    // иначе стартовали бы с пустым фильтром
     const STORAGE_KEY = 'p2pMonitorInputs';
-    chrome.storage.local.get(STORAGE_KEY, (data) => {
-        const saved = data?.[STORAGE_KEY];
-        if (saved) {
-            if (saved.targetPrice != null) targetPriceInput.value = saved.targetPrice;
-            if (saved.minAmount != null) minAmountInput.value = saved.minAmount;
-            if (saved.maxAmount != null) maxAmountInput.value = saved.maxAmount;
-            if (saved.autoFill != null) autoFillInput.checked = !!saved.autoFill;
-            if (saved.autoConfirm != null) autoConfirmInput.checked = !!saved.autoConfirm;
-        }
-        syncAutoConfirm();
+    const ready = new Promise(resolve => {
+        chrome.storage.local.get(STORAGE_KEY, (data) => {
+            const saved = data?.[STORAGE_KEY];
+            if (saved) {
+                if (saved.targetPrice != null) targetPriceInput.value = saved.targetPrice;
+                if (saved.minAmount != null) minAmountInput.value = saved.minAmount;
+                if (saved.maxAmount != null) maxAmountInput.value = saved.maxAmount;
+                if (saved.autoFill != null) autoFillInput.checked = !!saved.autoFill;
+                if (saved.autoConfirm != null) autoConfirmInput.checked = !!saved.autoConfirm;
+            }
+            syncAutoConfirm();
+            resolve();
+        });
     });
+
+    ui = {
+        startBtn, stopBtn, statusSpan, autoFillInput, autoConfirmInput,
+        targetPriceInput, minAmountInput, maxAmountInput, ready
+    };
 
     const persistInputs = () => {
         chrome.storage.local.set({
@@ -900,23 +1452,19 @@ function initializePanel() {
 
     // Раньше токен можно было ввести в панели — подчищаем остатки из storage
     chrome.storage.local.remove(['telegramToken', 'telegramChatId']);
-    loadTelegramFileConfig().then(({ token, chatId }) => {
-        tgStatusSpan.textContent = token && chatId ? 'TG: настроен' : 'TG: нет telegram.config.json';
+    // Сам конфиг странице не отдаём (web_accessible его прочитал бы и binance.com) — только «есть/нет»
+    bg({ type: 'tg_status' }).then(res => {
+        tgStatusSpan.textContent = !res ? 'TG: фон недоступен' : res.configured ? 'TG: настроен' : 'TG: нет telegram.config.json';
     });
 
     tgTestBtn.onclick = async () => {
-        const { token, chatId } = await tgGetConfig();
-        if (!token || !chatId) {
-            tgStatusSpan.textContent = 'Нет token/chatId в telegram.config.json';
+        tgStatusSpan.textContent = 'Отправляем...';
+        const res = await bg({ type: 'tg_test' });
+        if (!res) {
+            tgStatusSpan.textContent = 'TG ❌ расширение недоступно — перезагрузите страницу';
             return;
         }
-        tgStatusSpan.textContent = 'Отправляем...';
-        const res = await tgSendWith(token, chatId, 'P2P Monitor: тестовое сообщение ✅');
-        let bot = '';
-        try {
-            const me = await (await fetch(`https://api.telegram.org/bot${token}/getMe`)).json();
-            if (me.ok) bot = ` @${me.result.username}`;
-        } catch (e) { /* имя бота — только для красоты */ }
+        const bot = res.bot ? ` @${res.bot}` : '';
         tgStatusSpan.textContent = res.ok ? `TG${bot} ✅` : `TG${bot} ❌ ${res.reason}`;
     };
 
@@ -932,7 +1480,7 @@ function initializePanel() {
         const maxAmount   = maxRaw.trim() !== '' ? parseFloat(maxRaw) : null;
 
         if (isNaN(targetPrice) || isNaN(minAmount) || minAmount <= 0) {
-            return { ok: false, reason: 'некорректные курс или минимальная сумма' };
+            return { ok: false, reason: 'некорректные курс или минимальная сумма (/price, /amount)' };
         }
 
         clearInterval(monitoringInterval);
@@ -941,6 +1489,7 @@ function initializePanel() {
         startBtn.disabled = true;
         stopBtn.disabled = false;
         statusSpan.textContent = 'Мониторинг запущен...';
+        bg({ type: 'state', monitoring: true });
 
         monitoringInterval = setInterval(
             () => runMonitoringStep(targetPrice, minAmount, maxAmount, statusSpan),
@@ -972,8 +1521,13 @@ function initializePanel() {
     updateNbuRate();
     setInterval(updateNbuRate, 60 * 60 * 1000);
 
-    if (!willReload) {
-        resumeAfterNavigation();
-        telegramCommandLoop();
-    }
+    loadSkipAds();
+    if (isOrderPage()) enterOrderMode();
+    announce();
+    setInterval(() => {
+        if (location.href !== lastHref) {
+            lastHref = location.href;
+            onUrlChange();
+        }
+    }, 1000);
 }
